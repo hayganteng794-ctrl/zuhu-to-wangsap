@@ -6,13 +6,14 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 
 import { ImapFlow } from 'imapflow';
+import { simpleParser } from 'mailparser';
 import pino from 'pino';
 import fs from 'node:fs';
 import path from 'node:path';
 
 // ======================================================
 // ZOHO WHATSAPP OTP MONITOR
-// TEXT + HTML + MULTIPART SUPPORT
+// TEXT + HTML + MULTIPART + MIME DECODER
 // ======================================================
 
 const CONFIG_FILE = './zoho.json';
@@ -23,19 +24,27 @@ let sock;
 let waConnected = false;
 let imapStarted = false;
 let stopping = false;
+let reconnectingWA = false;
 
 let imapState = {};
+
 let configSaveQueue = Promise.resolve();
 let stateSaveQueue = Promise.resolve();
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+// ======================================================
+// LOG
+// ======================================================
+
 function log(message) {
-  console.log(`[${new Date().toLocaleTimeString('id-ID')}] ${message}`);
+  console.log(
+    `[${new Date().toLocaleTimeString('id-ID')}] ${message}`
+  );
 }
 
 // ======================================================
-// CONFIGURATION
+// CONFIG
 // ======================================================
 
 function loadConfig() {
@@ -43,7 +52,9 @@ function loadConfig() {
     throw new Error('File zoho.json tidak ditemukan!');
   }
 
-  config = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+  config = JSON.parse(
+    fs.readFileSync(CONFIG_FILE, 'utf8')
+  );
 
   if (!config.whatsapp) {
     throw new Error('Konfigurasi whatsapp tidak ditemukan.');
@@ -53,7 +64,9 @@ function loadConfig() {
     throw new Error('Belum ada akun Zoho.');
   }
 
-  const max = Number(config.settings?.max_accounts || 10);
+  const max = Number(
+    config.settings?.max_accounts || 10
+  );
 
   config.accounts = config.accounts
     .filter(account =>
@@ -67,13 +80,15 @@ function loadConfig() {
     throw new Error('Tidak ada akun Zoho yang valid.');
   }
 
-  fs.mkdirSync(config.whatsapp.data_dir || './data', {
-    recursive: true
-  });
+  fs.mkdirSync(
+    config.whatsapp.data_dir || './data',
+    { recursive: true }
+  );
 
-  fs.mkdirSync(config.whatsapp.session_dir || './session', {
-    recursive: true
-  });
+  fs.mkdirSync(
+    config.whatsapp.session_dir || './session',
+    { recursive: true }
+  );
 }
 
 async function saveConfig() {
@@ -183,7 +198,9 @@ function identityDigits(value) {
 function getOwnerList() {
   const owners = config.whatsapp.owner || [];
 
-  return Array.isArray(owners) ? owners : [owners];
+  return Array.isArray(owners)
+    ? owners
+    : [owners];
 }
 
 function isOwner(message) {
@@ -343,7 +360,8 @@ async function handleCommand(message) {
         `│ IMAP: ${imapStarted ? 'Aktif' : 'Belum aktif'}`,
         `│ Akun: ${config.accounts.length}`,
         `│ Grup: ${config.whatsapp.group_id || 'Belum diatur'}`,
-        '│ Format: TEXT + HTML',
+        '│ Parser: MAILPARSER',
+        '│ Format: TEXT + HTML + MIME',
         '│ Priority: Notification',
         '│            Sent',
         '│            INBOX',
@@ -354,7 +372,12 @@ async function handleCommand(message) {
   }
 
   if (command === '.reconnect') {
-    await reply(jid, 'Memulai ulang koneksi WhatsApp...');
+    await reply(
+      jid,
+      'Memulai ulang koneksi WhatsApp...'
+    );
+
+    reconnectingWA = true;
 
     try {
       await sock?.end(
@@ -407,6 +430,7 @@ async function startWhatsApp() {
 
     if (connection === 'open') {
       waConnected = true;
+      reconnectingWA = false;
 
       log('WhatsApp berhasil terhubung.');
 
@@ -442,13 +466,16 @@ async function startWhatsApp() {
 
         await sleep(5000);
 
-        startWhatsApp().catch(error => {
-          log(`Gagal reconnect WhatsApp: ${error.message}`);
-        });
+        if (!stopping) {
+          startWhatsApp().catch(error => {
+            log(`Gagal reconnect WhatsApp: ${error.message}`);
+          });
+        }
       }
     }
   });
 
+  // PAIRING CODE ONLY
   if (!state.creds.registered) {
     const number = String(
       config.whatsapp.number || ''
@@ -480,66 +507,57 @@ async function startWhatsApp() {
 }
 
 // ======================================================
-// HTML ENTITY DECODER
+// HTML CLEANER
 // ======================================================
 
 function decodeHtmlEntities(text) {
-  const entities = {
-    '&nbsp;': ' ',
-    '&amp;': '&',
-    '&lt;': '<',
-    '&gt;': '>',
-    '&quot;': '"',
-    '&apos;': "'",
-    '&#39;': "'",
-    '&ndash;': '-',
-    '&mdash;': '-',
-    '&rsquo;': "'",
-    '&lsquo;': "'",
-    '&rdquo;': '"',
-    '&ldquo;': '"'
+  const named = {
+    nbsp: ' ',
+    amp: '&',
+    lt: '<',
+    gt: '>',
+    quot: '"',
+    apos: "'",
+    ndash: '-',
+    mdash: '-',
+    rsquo: "'",
+    lsquo: "'",
+    rdquo: '"',
+    ldquo: '"',
+    hellip: '...'
   };
 
-  let output = String(text || '');
+  return String(text || '').replace(
+    /&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]+);/gi,
+    (match, entity) => {
+      if (entity[0] === '#') {
+        const hex = entity[1]?.toLowerCase() === 'x';
+        const number = hex
+          ? parseInt(entity.slice(2), 16)
+          : parseInt(entity.slice(1), 10);
 
-  output = output.replace(
-    /&(?:nbsp|amp|lt|gt|quot|apos|#39|ndash|mdash|rsquo|lsquo|rdquo|ldquo);/gi,
-    match => entities[match.toLowerCase()] ?? match
+        try {
+          return Number.isFinite(number)
+            ? String.fromCodePoint(number)
+            : match;
+        } catch {
+          return match;
+        }
+      }
+
+      return named[entity.toLowerCase()] ?? match;
+    }
   );
-
-  output = output.replace(/&#(\d+);/g, (_, number) => {
-    const code = Number(number);
-
-    try {
-      return String.fromCodePoint(code);
-    } catch {
-      return '';
-    }
-  });
-
-  output = output.replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
-    const code = parseInt(hex, 16);
-
-    try {
-      return String.fromCodePoint(code);
-    } catch {
-      return '';
-    }
-  });
-
-  return output;
 }
-
-// ======================================================
-// HTML TO TEXT
-// ======================================================
 
 function cleanHtml(html) {
   let text = String(html || '');
 
-  text = text.replace(/<head[\s\S]*?<\/head>/gi, ' ');
-  text = text.replace(/<script[\s\S]*?<\/script>/gi, ' ');
-  text = text.replace(/<style[\s\S]*?<\/style>/gi, ' ');
+  text = text.replace(
+    /<(script|style|head|title)[\s\S]*?<\/\1>/gi,
+    ' '
+  );
+
   text = text.replace(/<!--[\s\S]*?-->/g, ' ');
 
   text = text.replace(
@@ -551,209 +569,153 @@ function cleanHtml(html) {
 
   text = decodeHtmlEntities(text);
 
-  text = text
+  return text
     .replace(/\r/g, '\n')
-    .replace(/[ \t]+/g, ' ')
+    .replace(/[\t ]+/g, ' ')
     .replace(/\n\s*\n+/g, '\n')
     .trim();
-
-  return text;
 }
 
 // ======================================================
-// QUOTED PRINTABLE DECODER
+// RAW EMAIL READER
 // ======================================================
 
-function decodeQuotedPrintable(input) {
-  let text = String(input || '');
-
-  text = text.replace(/=\r?\n/g, '');
-
-  text = text.replace(/=([0-9A-F]{2})/gi, (_, hex) => {
-    return String.fromCharCode(parseInt(hex, 16));
-  });
-
-  return text;
-}
-
-// ======================================================
-// OTP EXTRACTION
-// ======================================================
-
-function extractOtp(text) {
-  const content = decodeQuotedPrintable(
-    cleanHtml(text)
-  )
-    .replace(/[\u200B-\u200D\uFEFF]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  if (!content) return null;
-
-  const patterns = [
-    /(?:otp|verification code|verify code|security code|authentication code|one[- ]time password|kode verifikasi|kode otp|passcode|confirmation code|kode konfirmasi|login code|access code|verification number|security number)[^\d]{0,120}(\d(?:[\s-]?\d){3,7})/i,
-
-    /(?:code|kode)[^\d]{0,50}(\d(?:[\s-]?\d){3,7})/i,
-
-    /(\d{6})/
-  ];
-
-  for (const pattern of patterns) {
-    const match = content.match(pattern);
-
-    if (!match?.[1]) continue;
-
-    const code = match[1].replace(/\D/g, '');
-
-    if (code.length >= 4 && code.length <= 8) {
-      return code;
-    }
-  }
-
-  return null;
-}
-
-// ======================================================
-// MIME STRUCTURE READER
-// ======================================================
-
-function getMimeType(node) {
-  const type = String(node?.type || '').toLowerCase();
-  const subtype = String(node?.subtype || '').toLowerCase();
-
-  if (type && subtype) {
-    return `${type}/${subtype}`;
-  }
-
-  return type;
-}
-
-function isAttachment(node) {
-  const disposition = node?.disposition;
-
-  if (typeof disposition === 'string') {
-    return disposition.toLowerCase() === 'attachment';
-  }
-
-  if (disposition?.type) {
-    return String(disposition.type).toLowerCase() === 'attachment';
-  }
-
-  return false;
-}
-
-function findTextParts(structure) {
-  const plain = [];
-  const html = [];
-
-  function walk(node) {
-    if (!node || typeof node !== 'object') return;
-
-    if (isAttachment(node)) return;
-
-    const mime = getMimeType(node);
-
-    if (mime === 'text/plain' && node.part) {
-      plain.push(node.part);
-    }
-
-    if (mime === 'text/html' && node.part) {
-      html.push(node.part);
-    }
-
-    if (Array.isArray(node.childNodes)) {
-      for (const child of node.childNodes) {
-        walk(child);
-      }
-    }
-  }
-
-  walk(structure);
-
-  return { plain, html };
-}
-
-// ======================================================
-// STREAM READER
-// ======================================================
-
-async function readLimitedStream(stream, maxBytes = 200000) {
+async function readRawEmail(stream, maxBytes = 5 * 1024 * 1024) {
   const chunks = [];
   let total = 0;
 
   for await (const chunk of stream) {
     const buffer = Buffer.from(chunk);
 
-    if (total + buffer.length > maxBytes) {
-      const remaining = maxBytes - total;
+    total += buffer.length;
 
-      if (remaining > 0) {
-        chunks.push(buffer.subarray(0, remaining));
-        total += remaining;
-      }
-
-      break;
+    if (total > maxBytes) {
+      throw new Error(
+        `Ukuran email melebihi batas ${maxBytes} byte.`
+      );
     }
 
     chunks.push(buffer);
-    total += buffer.length;
   }
 
-  return Buffer.concat(chunks).toString('utf8');
+  return Buffer.concat(chunks);
 }
 
 // ======================================================
-// READ ALL TEXT AND HTML PARTS
+// FULL MIME EMAIL PARSER
 // ======================================================
 
-async function getMessageBody(client, uid, structure) {
-  const parts = findTextParts(structure);
+async function getMessageBody(client, uid) {
+  try {
+    // Download keseluruhan email mentah.
+    // Jangan hanya mengambil satu MIME part.
+    const downloaded = await client.download(
+      uid,
+      undefined,
+      { uid: true }
+    );
 
-  const contents = [];
+    const rawEmail = await readRawEmail(
+      downloaded.content
+    );
 
-  // Ambil seluruh bagian text/plain
-  for (const part of parts.plain) {
-    try {
-      const result = await client.download(uid, part, {
-        uid: true
-      });
+    // Mailparser menangani:
+    // - text/plain
+    // - text/html
+    // - multipart/alternative
+    // - multipart/mixed
+    // - Base64
+    // - Quoted-printable
+    // - Charset
+    // - Encoded headers
+    const parsed = await simpleParser(rawEmail, {
+      skipHtmlToText: false,
+      skipTextToHtml: false,
+      skipImageLinks: true
+    });
 
-      const text = await readLimitedStream(
-        result.content,
-        200000
-      );
+    const contents = [];
 
-      if (text.trim()) {
-        contents.push(text);
+    if (parsed.text) {
+      contents.push(parsed.text);
+    }
+
+    if (parsed.html) {
+      const html = typeof parsed.html === 'string'
+        ? parsed.html
+        : parsed.html.toString('utf8');
+
+      contents.push(cleanHtml(html));
+    }
+
+    // Hindari mengandalkan hanya text/plain.
+    // Jika HTML tidak menghasilkan text biasa,
+    // hasil konversi HTML tetap dimasukkan.
+    const combined = contents
+      .filter(Boolean)
+      .join('\n');
+
+    return combined.trim();
+
+  } catch (error) {
+    log(
+      `[MIME] Gagal membaca UID ${uid}: ${error.message}`
+    );
+
+    return '';
+  }
+}
+
+// ======================================================
+// OTP EXTRACTOR
+// ======================================================
+
+function normalizeEmailText(text) {
+  return String(text || '')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractOtp(text) {
+  const content = normalizeEmailText(text);
+
+  if (!content) return null;
+
+  // Prioritaskan kode yang dekat dengan kata kunci OTP.
+  const keywordPatterns = [
+    /(?:confirmation code|verification code|verify code|security code|authentication code|login code|access code|one[- ]time password|one[- ]time code|passcode|otp|kode verifikasi|kode konfirmasi|kode otp)[^\d]{0,150}(\d(?:[\s-]?\d){3,7})/i,
+
+    /(?:enter|input|gunakan|masukkan|use)[^\d]{0,100}(\d(?:[\s-]?\d){3,7})/i,
+
+    /(?:code|kode)[^\d]{0,80}(\d(?:[\s-]?\d){3,7})/i
+  ];
+
+  for (const pattern of keywordPatterns) {
+    const match = content.match(pattern);
+
+    if (match?.[1]) {
+      const code = match[1].replace(/\D/g, '');
+
+      if (code.length >= 4 && code.length <= 8) {
+        return code;
       }
-    } catch (error) {
-      log(`Gagal membaca bagian text/plain UID ${uid}: ${error.message}`);
     }
   }
 
-  // Ambil seluruh bagian text/html
-  for (const part of parts.html) {
-    try {
-      const result = await client.download(uid, part, {
-        uid: true
-      });
+  // Fallback: kode enam digit yang berdiri sendiri.
+  const sixDigit = content.match(
+    /(?:^|\D)(\d{6})(?=\D|$)/
+  );
 
-      const html = await readLimitedStream(
-        result.content,
-        200000
-      );
-
-      const text = cleanHtml(html);
-
-      if (text.trim()) {
-        contents.push(text);
-      }
-    } catch (error) {
-      log(`Gagal membaca bagian text/html UID ${uid}: ${error.message}`);
-    }
+  if (sixDigit) {
+    return sixDigit[1];
   }
 
-  return contents.join('\n');
+  return null;
 }
 
 // ======================================================
@@ -799,18 +761,15 @@ function findPriorityFolder(folders, type) {
     ]
   };
 
-  const paths = folders.map(folder => ({
-    path: folder.path,
-    lower: String(folder.path || '').toLowerCase()
-  }));
+  const found = folders.find(folder => {
+    const lower = String(folder.path || '').toLowerCase();
 
-  const found = paths.find(folder =>
-    patterns[type].some(name =>
-      folder.lower === name ||
-      folder.lower.endsWith(`.${name}`) ||
-      folder.lower.endsWith(`/${name}`)
-    )
-  );
+    return patterns[type].some(name =>
+      lower === name ||
+      lower.endsWith(`.${name}`) ||
+      lower.endsWith(`/${name}`)
+    );
+  });
 
   return found?.path || null;
 }
@@ -818,46 +777,24 @@ function findPriorityFolder(folders, type) {
 async function getPriorityFolders(client) {
   const folders = await client.list();
 
-  const notification =
-    findPriorityFolder(folders, 'notification');
-
-  const sent =
-    findPriorityFolder(folders, 'sent');
-
-  const inbox =
-    findPriorityFolder(folders, 'inbox');
-
-  const spam =
-    findPriorityFolder(folders, 'spam');
+  const types = [
+    ['Notification', 'notification'],
+    ['Sent', 'sent'],
+    ['INBOX', 'inbox'],
+    ['Spam', 'spam']
+  ];
 
   const result = [];
 
-  if (notification) {
-    result.push({
-      name: 'Notification',
-      path: notification
-    });
-  }
+  for (const [name, type] of types) {
+    const folder = findPriorityFolder(folders, type);
 
-  if (sent) {
-    result.push({
-      name: 'Sent',
-      path: sent
-    });
-  }
-
-  if (inbox) {
-    result.push({
-      name: 'INBOX',
-      path: inbox
-    });
-  }
-
-  if (spam) {
-    result.push({
-      name: 'Spam',
-      path: spam
-    });
+    if (folder) {
+      result.push({
+        name,
+        path: folder
+      });
+    }
   }
 
   return result;
@@ -955,8 +892,7 @@ async function scanFolder(client, account, folder) {
       `${startUid}:${lastExistingUid}`,
       {
         uid: true,
-        envelope: true,
-        bodyStructure: true
+        envelope: true
       },
       {
         uid: true
@@ -973,8 +909,7 @@ async function scanFolder(client, account, folder) {
       try {
         body = await getMessageBody(
           client,
-          message.uid,
-          message.bodyStructure
+          message.uid
         );
       } catch (error) {
         log(
@@ -1001,6 +936,12 @@ async function scanFolder(client, account, folder) {
       log(
         `[${account.name}] UID ${message.uid} terkirim dari ${folder.name}.`
       );
+
+      if (!otp) {
+        log(
+          `[${account.name}] Isi email terbaca, tetapi kode tidak ditemukan.`
+        );
+      }
     }
   } catch (error) {
     log(
@@ -1089,10 +1030,12 @@ async function monitorAccount(account) {
 
         await sleep(1000);
       }
+
     } catch (error) {
       log(
         `[${account.name}] IMAP error: ${error.message}`
       );
+
     } finally {
       if (client) {
         try {
@@ -1149,7 +1092,7 @@ async function main() {
 ║          ZOHO WHATSAPP MONITOR            ║
 ║                OTP SYSTEM                 ║
 ║                                          ║
-║  TEXT + HTML + MULTIPART SUPPORT         ║
+║  TEXT + HTML + MULTIPART + MIME           ║
 ║                                          ║
 ║  1. Notification                         ║
 ║  2. Sent                                 ║
@@ -1162,10 +1105,15 @@ async function main() {
   loadImapState();
 
   log(`Akun Zoho: ${config.accounts.length}`);
+  log('Parser email: Mailparser');
   log('Menyiapkan koneksi WhatsApp...');
 
   await startWhatsApp();
 }
+
+// ======================================================
+// PROCESS HANDLERS
+// ======================================================
 
 process.on('uncaughtException', error => {
   log(`Uncaught Exception: ${error.message}`);
