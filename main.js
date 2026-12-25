@@ -12,8 +12,7 @@ import path from 'node:path';
 
 // ======================================================
 // ZOHO WHATSAPP OTP MONITOR
-// Node.js 20+
-// Priority: Notification -> Sent -> INBOX -> Spam
+// TEXT + HTML + MULTIPART SUPPORT
 // ======================================================
 
 const CONFIG_FILE = './zoho.json';
@@ -23,7 +22,6 @@ let config;
 let sock;
 let waConnected = false;
 let imapStarted = false;
-let reconnectingWA = false;
 let stopping = false;
 
 let imapState = {};
@@ -345,10 +343,11 @@ async function handleCommand(message) {
         `│ IMAP: ${imapStarted ? 'Aktif' : 'Belum aktif'}`,
         `│ Akun: ${config.accounts.length}`,
         `│ Grup: ${config.whatsapp.group_id || 'Belum diatur'}`,
-        '│ Prioritas: Notification',
-        '│             Sent',
-        '│             INBOX',
-        '│             Spam',
+        '│ Format: TEXT + HTML',
+        '│ Priority: Notification',
+        '│            Sent',
+        '│            INBOX',
+        '│            Spam',
         '╰────────────────'
       ].join('\n')
     );
@@ -356,8 +355,6 @@ async function handleCommand(message) {
 
   if (command === '.reconnect') {
     await reply(jid, 'Memulai ulang koneksi WhatsApp...');
-
-    reconnectingWA = true;
 
     try {
       await sock?.end(
@@ -410,7 +407,6 @@ async function startWhatsApp() {
 
     if (connection === 'open') {
       waConnected = true;
-      reconnectingWA = false;
 
       log('WhatsApp berhasil terhubung.');
 
@@ -442,8 +438,6 @@ async function startWhatsApp() {
       }
 
       if (!stopping) {
-        reconnectingWA = false;
-
         log('Mencoba menghubungkan ulang WhatsApp...');
 
         await sleep(5000);
@@ -455,7 +449,6 @@ async function startWhatsApp() {
     }
   });
 
-  // Pairing code saja, tanpa QR.
   if (!state.creds.registered) {
     const number = String(
       config.whatsapp.number || ''
@@ -487,36 +480,129 @@ async function startWhatsApp() {
 }
 
 // ======================================================
-// OTP EXTRACTION
+// HTML ENTITY DECODER
+// ======================================================
+
+function decodeHtmlEntities(text) {
+  const entities = {
+    '&nbsp;': ' ',
+    '&amp;': '&',
+    '&lt;': '<',
+    '&gt;': '>',
+    '&quot;': '"',
+    '&apos;': "'",
+    '&#39;': "'",
+    '&ndash;': '-',
+    '&mdash;': '-',
+    '&rsquo;': "'",
+    '&lsquo;': "'",
+    '&rdquo;': '"',
+    '&ldquo;': '"'
+  };
+
+  let output = String(text || '');
+
+  output = output.replace(
+    /&(?:nbsp|amp|lt|gt|quot|apos|#39|ndash|mdash|rsquo|lsquo|rdquo|ldquo);/gi,
+    match => entities[match.toLowerCase()] ?? match
+  );
+
+  output = output.replace(/&#(\d+);/g, (_, number) => {
+    const code = Number(number);
+
+    try {
+      return String.fromCodePoint(code);
+    } catch {
+      return '';
+    }
+  });
+
+  output = output.replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+    const code = parseInt(hex, 16);
+
+    try {
+      return String.fromCodePoint(code);
+    } catch {
+      return '';
+    }
+  });
+
+  return output;
+}
+
+// ======================================================
+// HTML TO TEXT
 // ======================================================
 
 function cleanHtml(html) {
-  return String(html || '')
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&#39;/gi, "'")
-    .replace(/&quot;/gi, '"')
-    .replace(/\s+/g, ' ')
+  let text = String(html || '');
+
+  text = text.replace(/<head[\s\S]*?<\/head>/gi, ' ');
+  text = text.replace(/<script[\s\S]*?<\/script>/gi, ' ');
+  text = text.replace(/<style[\s\S]*?<\/style>/gi, ' ');
+  text = text.replace(/<!--[\s\S]*?-->/g, ' ');
+
+  text = text.replace(
+    /<(br|\/p|\/div|\/tr|\/td|\/th|\/li|\/h[1-6])\b[^>]*>/gi,
+    '\n'
+  );
+
+  text = text.replace(/<[^>]+>/g, ' ');
+
+  text = decodeHtmlEntities(text);
+
+  text = text
+    .replace(/\r/g, '\n')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n\s*\n+/g, '\n')
     .trim();
+
+  return text;
 }
 
+// ======================================================
+// QUOTED PRINTABLE DECODER
+// ======================================================
+
+function decodeQuotedPrintable(input) {
+  let text = String(input || '');
+
+  text = text.replace(/=\r?\n/g, '');
+
+  text = text.replace(/=([0-9A-F]{2})/gi, (_, hex) => {
+    return String.fromCharCode(parseInt(hex, 16));
+  });
+
+  return text;
+}
+
+// ======================================================
+// OTP EXTRACTION
+// ======================================================
+
 function extractOtp(text) {
-  const content = String(text || '')
-    .replace(/=\r?\n/g, '')
-    .replace(/=\s*([0-9])/g, '$1')
-    .replace(/\s+/g, ' ');
+  const content = decodeQuotedPrintable(
+    cleanHtml(text)
+  )
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
 
-  const keywordPattern =
-    /(?:otp|verification code|verify code|security code|authentication code|one[- ]time password|kode verifikasi|kode otp|verification|passcode|kode konfirmasi|confirmation code)[^\d]{0,60}(\d(?:[\s-]?\d){3,7})/i;
+  if (!content) return null;
 
-  const match = content.match(keywordPattern);
+  const patterns = [
+    /(?:otp|verification code|verify code|security code|authentication code|one[- ]time password|kode verifikasi|kode otp|passcode|confirmation code|kode konfirmasi|login code|access code|verification number|security number)[^\d]{0,120}(\d(?:[\s-]?\d){3,7})/i,
 
-  if (match?.[1]) {
+    /(?:code|kode)[^\d]{0,50}(\d(?:[\s-]?\d){3,7})/i,
+
+    /(\d{6})/
+  ];
+
+  for (const pattern of patterns) {
+    const match = content.match(pattern);
+
+    if (!match?.[1]) continue;
+
     const code = match[1].replace(/\D/g, '');
 
     if (code.length >= 4 && code.length <= 8) {
@@ -524,13 +610,11 @@ function extractOtp(text) {
     }
   }
 
-  const candidates = content.match(/\b\d{4,8}\b/g) || [];
-
-  return candidates[0] || null;
+  return null;
 }
 
 // ======================================================
-// MIME BODY PARTS
+// MIME STRUCTURE READER
 // ======================================================
 
 function getMimeType(node) {
@@ -589,7 +673,11 @@ function findTextParts(structure) {
   return { plain, html };
 }
 
-async function readLimitedStream(stream, maxBytes = 65536) {
+// ======================================================
+// STREAM READER
+// ======================================================
+
+async function readLimitedStream(stream, maxBytes = 200000) {
   const chunks = [];
   let total = 0;
 
@@ -601,6 +689,7 @@ async function readLimitedStream(stream, maxBytes = 65536) {
 
       if (remaining > 0) {
         chunks.push(buffer.subarray(0, remaining));
+        total += remaining;
       }
 
       break;
@@ -608,57 +697,67 @@ async function readLimitedStream(stream, maxBytes = 65536) {
 
     chunks.push(buffer);
     total += buffer.length;
-
-    if (total >= maxBytes) break;
   }
 
   return Buffer.concat(chunks).toString('utf8');
 }
 
+// ======================================================
+// READ ALL TEXT AND HTML PARTS
+// ======================================================
+
 async function getMessageBody(client, uid, structure) {
   const parts = findTextParts(structure);
 
+  const contents = [];
+
+  // Ambil seluruh bagian text/plain
   for (const part of parts.plain) {
     try {
-      const result = await client.download(
-        uid,
-        part,
-        {
-          uid: true,
-          maxBytes: 65536
-        }
+      const result = await client.download(uid, part, {
+        uid: true
+      });
+
+      const text = await readLimitedStream(
+        result.content,
+        200000
       );
 
-      const text = await readLimitedStream(result.content);
-
-      if (text.trim()) return text;
-    } catch {}
+      if (text.trim()) {
+        contents.push(text);
+      }
+    } catch (error) {
+      log(`Gagal membaca bagian text/plain UID ${uid}: ${error.message}`);
+    }
   }
 
+  // Ambil seluruh bagian text/html
   for (const part of parts.html) {
     try {
-      const result = await client.download(
-        uid,
-        part,
-        {
-          uid: true,
-          maxBytes: 65536
-        }
+      const result = await client.download(uid, part, {
+        uid: true
+      });
+
+      const html = await readLimitedStream(
+        result.content,
+        200000
       );
 
-      const html = await readLimitedStream(result.content);
       const text = cleanHtml(html);
 
-      if (text.trim()) return text;
-    } catch {}
+      if (text.trim()) {
+        contents.push(text);
+      }
+    } catch (error) {
+      log(`Gagal membaca bagian text/html UID ${uid}: ${error.message}`);
+    }
   }
 
-  return '';
+  return contents.join('\n');
 }
 
 // ======================================================
 // FOLDER PRIORITY
-// NOTIFICATION -> SENT -> INBOX -> SPAM
 // ======================================================
 
 function findPriorityFolder(folders, type) {
@@ -939,11 +1038,9 @@ async function monitorAccount(account) {
         },
 
         logger: false,
-
         socketTimeout: 0,
         connectionTimeout: 30000,
         greetingTimeout: 15000,
-
         disableAutoIdle: false
       });
 
@@ -983,12 +1080,6 @@ async function monitorAccount(account) {
           await sleep(1000);
           continue;
         }
-
-        // PRIORITAS PEMANTAUAN:
-        // 1. Notification
-        // 2. Sent
-        // 3. INBOX
-        // 4. Spam
 
         for (const folder of folders) {
           if (stopping || !client.usable) break;
@@ -1057,6 +1148,8 @@ async function main() {
 ╔══════════════════════════════════════════╗
 ║          ZOHO WHATSAPP MONITOR            ║
 ║                OTP SYSTEM                 ║
+║                                          ║
+║  TEXT + HTML + MULTIPART SUPPORT         ║
 ║                                          ║
 ║  1. Notification                         ║
 ║  2. Sent                                 ║
