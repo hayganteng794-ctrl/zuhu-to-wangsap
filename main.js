@@ -1,3 +1,4 @@
+
 import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
@@ -10,8 +11,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 // ======================================================
-// VEXORA / ZOHO WHATSAPP OTP MONITOR
+// ZOHO WHATSAPP OTP MONITOR
 // Node.js 20+
+// Priority: Notification -> Sent -> INBOX -> Spam
 // ======================================================
 
 const CONFIG_FILE = './zoho.json';
@@ -34,10 +36,13 @@ function log(message) {
   console.log(`[${new Date().toLocaleTimeString('id-ID')}] ${message}`);
 }
 
+// ======================================================
+// CONFIGURATION
+// ======================================================
+
 function loadConfig() {
   if (!fs.existsSync(CONFIG_FILE)) {
-    console.error('File zoho.json tidak ditemukan!');
-    process.exit(1);
+    throw new Error('File zoho.json tidak ditemukan!');
   }
 
   config = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
@@ -46,8 +51,8 @@ function loadConfig() {
     throw new Error('Konfigurasi whatsapp tidak ditemukan.');
   }
 
-  if (!Array.isArray(config.accounts) || config.accounts.length === 0) {
-    throw new Error('Belum ada akun Zoho di konfigurasi accounts.');
+  if (!Array.isArray(config.accounts) || !config.accounts.length) {
+    throw new Error('Belum ada akun Zoho.');
   }
 
   const max = Number(config.settings?.max_accounts || 10);
@@ -88,9 +93,15 @@ async function saveConfig() {
   return configSaveQueue;
 }
 
+// ======================================================
+// IMAP STATE
+// ======================================================
+
 function getStateFile() {
   const dir = config.whatsapp.data_dir || './data';
+
   fs.mkdirSync(dir, { recursive: true });
+
   return path.join(dir, 'imap-state.json');
 }
 
@@ -99,7 +110,9 @@ function loadImapState() {
 
   try {
     if (fs.existsSync(file)) {
-      imapState = JSON.parse(fs.readFileSync(file, 'utf8'));
+      imapState = JSON.parse(
+        fs.readFileSync(file, 'utf8')
+      );
     }
   } catch {
     imapState = {};
@@ -182,6 +195,7 @@ function isOwner(message) {
     message.key?.participant,
     message.key?.participantAlt,
     message.key?.remoteJid,
+    message.key?.remoteJidAlt,
     message.participant,
     message.participantAlt
   ].filter(Boolean);
@@ -239,9 +253,11 @@ async function reply(jid, text) {
 
 async function handleCommand(message) {
   const jid = message.key?.remoteJid;
+
   if (!jid || jid === 'status@broadcast') return;
 
   const text = getMessageText(message);
+
   if (!text.startsWith('.')) return;
 
   const command = text.split(/\s+/)[0].toLowerCase();
@@ -293,6 +309,7 @@ async function handleCommand(message) {
     }
 
     config.whatsapp.group_id = jid;
+
     await saveConfig();
 
     return reply(
@@ -320,8 +337,6 @@ async function handleCommand(message) {
   }
 
   if (command === '.status') {
-    const group = config.whatsapp.group_id || 'Belum diatur';
-
     return reply(
       jid,
       [
@@ -329,7 +344,11 @@ async function handleCommand(message) {
         `│ WhatsApp: ${waConnected ? 'Terhubung' : 'Terputus'}`,
         `│ IMAP: ${imapStarted ? 'Aktif' : 'Belum aktif'}`,
         `│ Akun: ${config.accounts.length}`,
-        `│ Grup: ${group}`,
+        `│ Grup: ${config.whatsapp.group_id || 'Belum diatur'}`,
+        '│ Prioritas: Notification',
+        '│             Sent',
+        '│             INBOX',
+        '│             Spam',
         '╰────────────────'
       ].join('\n')
     );
@@ -337,10 +356,13 @@ async function handleCommand(message) {
 
   if (command === '.reconnect') {
     await reply(jid, 'Memulai ulang koneksi WhatsApp...');
+
     reconnectingWA = true;
 
     try {
-      await sock?.end(new Error('Reconnect diminta owner.'));
+      await sock?.end(
+        new Error('Reconnect diminta owner.')
+      );
     } catch {}
 
     return;
@@ -352,7 +374,8 @@ async function handleCommand(message) {
 // ======================================================
 
 async function startWhatsApp() {
-  const sessionDir = config.whatsapp.session_dir || './session';
+  const sessionDir =
+    config.whatsapp.session_dir || './session';
 
   const { state, saveCreds } =
     await useMultiFileAuthState(sessionDir);
@@ -393,6 +416,7 @@ async function startWhatsApp() {
 
       if (!imapStarted) {
         imapStarted = true;
+
         startAllImapMonitors().catch(error => {
           log(`Kesalahan monitor IMAP: ${error.message}`);
         });
@@ -405,7 +429,9 @@ async function startWhatsApp() {
       const statusCode =
         lastDisconnect?.error?.output?.statusCode;
 
-      log(`WhatsApp terputus. Status: ${statusCode || 'unknown'}`);
+      log(
+        `WhatsApp terputus. Status: ${statusCode || 'unknown'}`
+      );
 
       if (
         statusCode === DisconnectReason.loggedOut ||
@@ -415,10 +441,13 @@ async function startWhatsApp() {
         return;
       }
 
-      if (reconnectingWA || !stopping) {
+      if (!stopping) {
         reconnectingWA = false;
+
         log('Mencoba menghubungkan ulang WhatsApp...');
+
         await sleep(5000);
+
         startWhatsApp().catch(error => {
           log(`Gagal reconnect WhatsApp: ${error.message}`);
         });
@@ -426,10 +455,11 @@ async function startWhatsApp() {
     }
   });
 
-  // Pairing code hanya jika session belum terdaftar.
+  // Pairing code saja, tanpa QR.
   if (!state.creds.registered) {
-    const number = String(config.whatsapp.number || '')
-      .replace(/\D/g, '');
+    const number = String(
+      config.whatsapp.number || ''
+    ).replace(/\D/g, '');
 
     if (!number) {
       throw new Error(
@@ -482,13 +512,16 @@ function extractOtp(text) {
     .replace(/\s+/g, ' ');
 
   const keywordPattern =
-    /(?:otp|verification code|verify code|security code|authentication code|one[- ]time password|kode verifikasi|kode otp|verification|passcode)[^\d]{0,60}(\d(?:[\s-]?\d){3,7})/i;
+    /(?:otp|verification code|verify code|security code|authentication code|one[- ]time password|kode verifikasi|kode otp|verification|passcode|kode konfirmasi|confirmation code)[^\d]{0,60}(\d(?:[\s-]?\d){3,7})/i;
 
   const match = content.match(keywordPattern);
 
   if (match?.[1]) {
     const code = match[1].replace(/\D/g, '');
-    if (code.length >= 4 && code.length <= 8) return code;
+
+    if (code.length >= 4 && code.length <= 8) {
+      return code;
+    }
   }
 
   const candidates = content.match(/\b\d{4,8}\b/g) || [];
@@ -504,7 +537,9 @@ function getMimeType(node) {
   const type = String(node?.type || '').toLowerCase();
   const subtype = String(node?.subtype || '').toLowerCase();
 
-  if (type && subtype) return `${type}/${subtype}`;
+  if (type && subtype) {
+    return `${type}/${subtype}`;
+  }
 
   return type;
 }
@@ -529,6 +564,7 @@ function findTextParts(structure) {
 
   function walk(node) {
     if (!node || typeof node !== 'object') return;
+
     if (isAttachment(node)) return;
 
     const mime = getMimeType(node);
@@ -582,7 +618,6 @@ async function readLimitedStream(stream, maxBytes = 65536) {
 async function getMessageBody(client, uid, structure) {
   const parts = findTextParts(structure);
 
-  // Utamakan text/plain agar pemrosesan lebih ringan.
   for (const part of parts.plain) {
     try {
       const result = await client.download(
@@ -600,7 +635,6 @@ async function getMessageBody(client, uid, structure) {
     } catch {}
   }
 
-  // HTML hanya digunakan jika text/plain tidak tersedia.
   for (const part of parts.html) {
     try {
       const result = await client.download(
@@ -623,11 +657,13 @@ async function getMessageBody(client, uid, structure) {
 }
 
 // ======================================================
-// FOLDER PRIORITY: SENT -> INBOX -> SPAM
+// FOLDER PRIORITY
+// NOTIFICATION -> SENT -> INBOX -> SPAM
 // ======================================================
 
 function findPriorityFolder(folders, type) {
   const specialMap = {
+    notification: null,
     sent: '\\sent',
     inbox: '\\inbox',
     spam: '\\junk'
@@ -635,15 +671,19 @@ function findPriorityFolder(folders, type) {
 
   const special = specialMap[type];
 
-  // Utamakan specialUse dari server Zoho.
-  const bySpecialUse = folders.find(folder =>
-    String(folder.specialUse || '').toLowerCase() === special
-  );
+  if (special) {
+    const bySpecialUse = folders.find(folder =>
+      String(folder.specialUse || '').toLowerCase() === special
+    );
 
-  if (bySpecialUse) return bySpecialUse.path;
+    if (bySpecialUse) return bySpecialUse.path;
+  }
 
-  // Fallback jika server tidak memberikan specialUse.
   const patterns = {
+    notification: [
+      'notification',
+      'notifications'
+    ],
     sent: [
       'sent',
       'sent items',
@@ -679,15 +719,47 @@ function findPriorityFolder(folders, type) {
 async function getPriorityFolders(client) {
   const folders = await client.list();
 
-  const sent = findPriorityFolder(folders, 'sent');
-  const inbox = findPriorityFolder(folders, 'inbox');
-  const spam = findPriorityFolder(folders, 'spam');
+  const notification =
+    findPriorityFolder(folders, 'notification');
+
+  const sent =
+    findPriorityFolder(folders, 'sent');
+
+  const inbox =
+    findPriorityFolder(folders, 'inbox');
+
+  const spam =
+    findPriorityFolder(folders, 'spam');
 
   const result = [];
 
-  if (sent) result.push({ name: 'Sent', path: sent });
-  if (inbox) result.push({ name: 'INBOX', path: inbox });
-  if (spam) result.push({ name: 'Spam', path: spam });
+  if (notification) {
+    result.push({
+      name: 'Notification',
+      path: notification
+    });
+  }
+
+  if (sent) {
+    result.push({
+      name: 'Sent',
+      path: sent
+    });
+  }
+
+  if (inbox) {
+    result.push({
+      name: 'INBOX',
+      path: inbox
+    });
+  }
+
+  if (spam) {
+    result.push({
+      name: 'Spam',
+      path: spam
+    });
+  }
 
   return result;
 }
@@ -700,7 +772,10 @@ async function sendOtpNotification(account, folder, message, otp) {
   const group = config.whatsapp.group_id;
 
   if (!group) {
-    log(`[${account.name}] Grup belum diatur. Ketik .setgroup di grup tujuan.`);
+    log(
+      `[${account.name}] Grup belum diatur. Ketik .setgroup di grup tujuan.`
+    );
+
     return false;
   }
 
@@ -730,10 +805,16 @@ async function sendOtpNotification(account, folder, message, otp) {
   ].join('\n');
 
   try {
+    if (!waConnected || !sock) return false;
+
     await sock.sendMessage(group, { text });
+
     return true;
   } catch (error) {
-    log(`[${account.name}] Gagal mengirim WhatsApp: ${error.message}`);
+    log(
+      `[${account.name}] Gagal mengirim WhatsApp: ${error.message}`
+    );
+
     return false;
   }
 }
@@ -755,14 +836,14 @@ async function scanFolder(client, account, folder) {
 
     let lastUid = Number(imapState[key] || 0);
 
-    // Pada pemantauan pertama, jangan kirim email lama
-    // jika initial_scan bernilai false.
     if (
       lastUid === 0 &&
       config.settings?.initial_scan === false
     ) {
       imapState[key] = Math.max(0, uidNext - 1);
+
       await saveImapState();
+
       return;
     }
 
@@ -797,7 +878,9 @@ async function scanFolder(client, account, folder) {
           message.bodyStructure
         );
       } catch (error) {
-        log(`[${account.name}] Gagal membaca email UID ${message.uid}: ${error.message}`);
+        log(
+          `[${account.name}] Gagal membaca UID ${message.uid}: ${error.message}`
+        );
       }
 
       const otp = extractOtp(body);
@@ -809,7 +892,6 @@ async function scanFolder(client, account, folder) {
         otp
       );
 
-      // UID hanya disimpan setelah notifikasi berhasil dikirim.
       if (!sent) break;
 
       imapState[key] = message.uid;
@@ -822,7 +904,9 @@ async function scanFolder(client, account, folder) {
       );
     }
   } catch (error) {
-    log(`[${account.name}] Folder ${folder.name}: ${error.message}`);
+    log(
+      `[${account.name}] Folder ${folder.name}: ${error.message}`
+    );
   }
 }
 
@@ -832,7 +916,6 @@ async function scanFolder(client, account, folder) {
 
 async function monitorAccount(account) {
   const host = getImapHost(account.email);
-
   const port = Number(config.settings?.imap_port || 993);
 
   const reconnectDelay = Number(
@@ -871,12 +954,29 @@ async function monitorAccount(account) {
       const folders = await getPriorityFolders(client);
 
       if (!folders.length) {
-        throw new Error('Folder Sent, INBOX, dan Spam tidak ditemukan.');
+        throw new Error(
+          'Folder Notification, Sent, INBOX, dan Spam tidak ditemukan.'
+        );
       }
 
       log(
         `[${account.name}] Prioritas: ${folders.map(f => f.name).join(' -> ')}`
       );
+
+      const missing = [
+        'Notification',
+        'Sent',
+        'INBOX',
+        'Spam'
+      ].filter(name =>
+        !folders.some(folder => folder.name === name)
+      );
+
+      if (missing.length) {
+        log(
+          `[${account.name}] Folder tidak ditemukan: ${missing.join(', ')}`
+        );
+      }
 
       while (!stopping && client.usable) {
         if (!waConnected) {
@@ -884,21 +984,24 @@ async function monitorAccount(account) {
           continue;
         }
 
-        // Selalu scan dengan urutan:
-        // 1. Sent
-        // 2. INBOX
-        // 3. Spam
+        // PRIORITAS PEMANTAUAN:
+        // 1. Notification
+        // 2. Sent
+        // 3. INBOX
+        // 4. Spam
+
         for (const folder of folders) {
           if (stopping || !client.usable) break;
 
           await scanFolder(client, account, folder);
         }
 
-        // Siklus scan pendek agar email baru cepat terdeteksi.
         await sleep(1000);
       }
     } catch (error) {
-      log(`[${account.name}] IMAP error: ${error.message}`);
+      log(
+        `[${account.name}] IMAP error: ${error.message}`
+      );
     } finally {
       if (client) {
         try {
@@ -908,7 +1011,10 @@ async function monitorAccount(account) {
     }
 
     if (!stopping) {
-      log(`[${account.name}] Mencoba menghubungkan ulang IMAP...`);
+      log(
+        `[${account.name}] Mencoba menghubungkan ulang IMAP...`
+      );
+
       await sleep(reconnectDelay);
     }
   }
@@ -920,7 +1026,10 @@ async function monitorAccount(account) {
 
 async function startAllImapMonitors() {
   if (!waConnected) {
-    log('Menunggu WhatsApp terhubung sebelum memulai IMAP...');
+    log(
+      'Menunggu WhatsApp terhubung sebelum memulai IMAP...'
+    );
+
     return;
   }
 
@@ -929,7 +1038,9 @@ async function startAllImapMonitors() {
   await Promise.all(
     config.accounts.map(account =>
       monitorAccount(account).catch(error => {
-        log(`[${account.name}] Monitor berhenti: ${error.message}`);
+        log(
+          `[${account.name}] Monitor berhenti: ${error.message}`
+        );
       })
     )
   );
@@ -943,10 +1054,15 @@ async function main() {
   console.clear();
 
   console.log(`
-╔══════════════════════════════════════╗
-║          ZOHO WHATSAPP MONITOR       ║
-║              OTP SYSTEM              ║
-╚══════════════════════════════════════╝
+╔══════════════════════════════════════════╗
+║          ZOHO WHATSAPP MONITOR            ║
+║                OTP SYSTEM                 ║
+║                                          ║
+║  1. Notification                         ║
+║  2. Sent                                 ║
+║  3. INBOX                                ║
+║  4. Spam                                 ║
+╚══════════════════════════════════════════╝
 `);
 
   loadConfig();
@@ -963,7 +1079,9 @@ process.on('uncaughtException', error => {
 });
 
 process.on('unhandledRejection', error => {
-  log(`Unhandled Rejection: ${error?.message || error}`);
+  log(
+    `Unhandled Rejection: ${error?.message || error}`
+  );
 });
 
 process.on('SIGINT', () => {
