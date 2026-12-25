@@ -1,0 +1,68 @@
+{
+  "whatsapp": {
+    "number": "855979390000",
+    "owner": [
+      "6285124815989"
+    ],
+    "group_id": "120363409206533681@g.us",
+    "data_dir": "./data",
+    "session_dir": "./session"
+  },
+  "settings": {
+    "max_accounts": 10,
+    "imap_port": 993,
+    "imap_secure": true,
+    "reconnect_delay": 5000,
+    "initial_scan": false
+  },
+  "accounts": [
+    {
+      "name": "ZOHO-SG-01",
+      "email": "lctuhharuscantik@zohomail.sg",
+      "app_password": "BvAxDpDd1g7K",
+      "imap_host": "imap.zoho.sg"
+    },
+    {
+      "name": "ZOHO-SG-02",
+      "email": "estehanjeng@zohomail.sg",
+      "app_password": "mkKLPRLjHWYY",
+      "imap_host": "imap.zoho.sg"
+    },
+    {
+      "name": "ZOHO-SG-03",
+      "email": "freakbangetanjng@zohomail.sg",
+      "app_password": "ZzjPJ72WvU1v",
+      "imap_host": "imap.zoho.sg"
+    },
+    {
+      "name": "ZOHO-SG-04",
+      "email": "mengapaharusaku@zohomail.sg",
+      "app_password": "s2FHsSjKLJKe",
+      "imap_host": "imap.zoho.sg"
+    },
+    {
+      "name": "ZOHO-SG-05",
+      "email": "yaudahakusalah@zohomail.sg",
+      "app_password": "k2xcvYcjGRxu",
+      "imap_host": "imap.zoho.sg"
+    },
+    {
+      "name": "ZOHO-SG-06",
+      "email": "gemoytobrutahh@zohomail.sg",
+      "app_password": "hzWh2iUNXLUA",
+      "imap_host": "imap.zoho.sg"
+    },
+    {
+      "name": "ZOHO-SG-07",
+      "email": "yatimloanjeng@zohomail.sg",
+      "app_password": "6tdWVhz7vRuT",
+      "imap_host": "imap.zoho.sg"
+    },
+    {
+      "name": "ZOHO-COM-08",
+      "email": "yulakinguna@zohomail.com",
+      "app_password": "m2eSTgTi6qH5",
+      "imap_host": "imap.zoho.com"
+    }
+  ]
+}
