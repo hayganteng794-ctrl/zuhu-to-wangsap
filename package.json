@@ -1,0 +1,18 @@
+{
+  "name": "zoho-whatsapp-monitor",
+  "version": "8.0.0",
+  "private": true,
+  "type": "module",
+  "main": "main.js",
+  "scripts": {
+    "start": "node main.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "7.3.0",
+    "imapflow": "^1.0.181",
+    "pino": "^9.6.0"
+  }
+}
